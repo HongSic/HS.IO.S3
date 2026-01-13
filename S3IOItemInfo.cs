@@ -21,16 +21,16 @@ namespace HS.IO.S3
         private string _Type;
         private IOItemKind _Kind;
         private long _Length;
-        private DateTime _ModifyTime;
-        private DateTime _CreateTime;
+        private DateTime? _ModifyTime;
+        private DateTime? _CreateTime;
 
         public GetObjectMetadataResponse Metadata { get; private set; }
 
         public override string Type => _Type;
         public override IOItemKind Kind => _Kind;
         public override long Length => _Length;
-        public override DateTime ModifyTime => _ModifyTime;
-        public override DateTime CreateTime => _CreateTime;
+        public override DateTime? ModifyTime => _ModifyTime;
+        public override DateTime? CreateTime => _CreateTime;
 
         public string VersionID { get; private set; }
 
