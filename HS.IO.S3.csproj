@@ -2,7 +2,7 @@
 
   <PropertyGroup>
     <TargetFramework>netstandard2.0</TargetFramework>
-    <LangVersion>6</LangVersion>
+    <LangVersion>7.3</LangVersion>
     <PackageProjectUrl>https://github.com/HongSic/HS.IO.S3.git</PackageProjectUrl>
     <Title>HS.IO.S3</Title>
     <Authors>HSKernel</Authors>
@@ -13,8 +13,10 @@
     <AssemblyVersion>1.0.0.0</AssemblyVersion>
   </PropertyGroup>
 
+  <!-- AWSSDK 를 쓰는 구현은 하위 폴더의 따로 된 프로젝트 (HS.IO.S3.AWS) -->
   <ItemGroup>
-    <PackageReference Include="AWSSDK.S3" Version="4.0.17.1" />
+    <Compile Remove="HS.IO.S3.AWS\**" />
+    <None Remove="HS.IO.S3.AWS\**" />
   </ItemGroup>
 
   <ItemGroup>
