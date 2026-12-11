@@ -27,7 +27,7 @@ namespace HS.IO.S3
 
         /// <summary>AWSSDK 4 는 시각을 UTC 로 준다 — 직접 구현과 같게 이 PC 의 시각으로.</summary>
         static DateTime? Local(DateTime? Time) => Time == null ? (DateTime?)null : Time.Value.ToLocalTime();
-        static S3Exception Wrap(AmazonS3Exception ex) => new S3Exception(ex.StatusCode, ex.ErrorCode, ex.Message, ex);
+        static S3Exception Wrap(AmazonS3Exception ex) => new S3Exception(ex.StatusCode, ex.ErrorCode, ex.Message, ex) { ServerMessage = ex.Message };
 
         public async Task<S3ListResult> ListAsync(string Bucket, string Prefix, string Delimiter, int MaxKeys, string ContinuationToken, CancellationToken cancellationToken)
         {
@@ -160,6 +160,37 @@ namespace HS.IO.S3
         {
             try { await S3Client.AbortMultipartUploadAsync(Bucket, Key, UploadId, cancellationToken).ConfigureAwait(false); }
             catch (AmazonS3Exception ex) { throw Wrap(ex); }
+        }
+
+        public async Task<string> CopyPartAsync(string Bucket, string Key, long Offset, long Count, string DestinationBucket, string DestinationKey, string UploadId, int PartNumber, CancellationToken cancellationToken)
+        {
+            try
+            {
+                var response = await S3Client.CopyPartAsync(new CopyPartRequest
+                {
+                    SourceBucket = Bucket, SourceKey = Key, DestinationBucket = DestinationBucket, DestinationKey = DestinationKey,
+                    UploadId = UploadId, PartNumber = PartNumber, FirstByte = Offset, LastByte = Offset + Count - 1,
+                }, cancellationToken).ConfigureAwait(false);
+                return response.ETag;
+            }
+            catch (AmazonS3Exception ex) { throw Wrap(ex); }
+        }
+
+        public async Task<List<S3DeleteError>> DeleteManyAsync(string Bucket, IList<string> Keys, CancellationToken cancellationToken)
+        {
+            var errors = new List<S3DeleteError>();
+            if (Keys == null || Keys.Count == 0) return errors;
+            var request = new DeleteObjectsRequest { BucketName = Bucket, Quiet = true, Objects = new List<KeyVersion>(Keys.Count) };
+            for (int i = 0; i < Keys.Count; i++) request.Objects.Add(new KeyVersion { Key = Keys[i] });
+
+            List<DeleteError> failed;
+            try { failed = (await S3Client.DeleteObjectsAsync(request, cancellationToken).ConfigureAwait(false)).DeleteErrors; }
+            catch (DeleteObjectsException ex) { failed = ex.Response == null ? null : ex.Response.DeleteErrors; if (failed == null || failed.Count == 0) throw Wrap(ex); } // 일부를 못 지우면 SDK 는 예외로 알린다
+            catch (AmazonS3Exception ex) { throw Wrap(ex); }
+
+            if (failed != null)
+                foreach (var e in failed) errors.Add(new S3DeleteError { Key = e.Key, Code = e.Code, Message = e.Message });
+            return errors;
         }
 
         public void Dispose() { if (DisposeClient) S3Client?.Dispose(); }

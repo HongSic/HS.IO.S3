@@ -32,6 +32,22 @@ namespace HS.IO.S3
         /// <summary>나눠 올리기 끝 (ETags 는 조각 번호 순서).</summary>
         Task CompleteMultipartAsync(string Bucket, string Key, string UploadId, IList<string> ETags, CancellationToken cancellationToken);
         Task AbortMultipartAsync(string Bucket, string Key, string UploadId, CancellationToken cancellationToken);
+        /// <summary>
+        /// 나눠 올리기의 조각 하나를 서버 안에 있는 객체의 한 부분 (Offset 부터 Count 바이트) 으로 채운다 → ETag.
+        /// 5GB 넘는 객체를 서버 안에서 복사할 때 쓴다.
+        /// </summary>
+        Task<string> CopyPartAsync(string Bucket, string Key, long Offset, long Count, string DestinationBucket, string DestinationKey, string UploadId, int PartNumber, CancellationToken cancellationToken);
+
+        /// <summary>여러 객체를 한 번에 지운다 (1000개까지). 지우지 못한 것만 돌려준다 (다 지웠으면 빈 목록).</summary>
+        Task<List<S3DeleteError>> DeleteManyAsync(string Bucket, IList<string> Keys, CancellationToken cancellationToken);
+    }
+
+    /// <summary><see cref="IS3Client.DeleteManyAsync"/> 에서 지우지 못한 객체 하나.</summary>
+    public class S3DeleteError
+    {
+        public string Key { get; set; }
+        public string Code { get; set; }
+        public string Message { get; set; }
     }
 
     public class S3ObjectInfo
@@ -65,5 +81,19 @@ namespace HS.IO.S3
         public HttpStatusCode StatusCode { get; private set; }
         /// <summary>S3 오류 코드 (NoSuchKey, AccessDenied ...). 모르면 null.</summary>
         public string Code { get; private set; }
+        /// <summary>서버가 준 글 그대로 (상태 / 코드를 붙이지 않은 것). 모르면 null.</summary>
+        public string ServerMessage { get; set; }
+    }
+
+    /// <summary>여러 객체를 지우다가 일부를 지우지 못함.</summary>
+    public class S3DeleteException : S3Exception
+    {
+        public S3DeleteException(IList<S3DeleteError> Errors)
+            : base(HttpStatusCode.OK, Errors[0].Code, string.Format("S3: {0} 개를 지우지 못했습니다 — {1} ({2})", Errors.Count, Errors[0].Key, Errors[0].Message ?? Errors[0].Code))
+        {
+            this.Errors = Errors;
+            ServerMessage = Errors[0].Message;
+        }
+        public IList<S3DeleteError> Errors { get; private set; }
     }
 }

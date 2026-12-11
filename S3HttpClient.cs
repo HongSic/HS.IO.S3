@@ -180,7 +180,7 @@ namespace HS.IO.S3
             catch { /* 본문이 XML 이 아님 (HEAD 등) */ }
             var status = Response.StatusCode;
             Response.Dispose();
-            return new S3Exception(status, code, string.Format("S3 {0} ({1}): {2}", (int)status, code ?? status.ToString(), message ?? status.ToString()));
+            return new S3Exception(status, code, string.Format("S3 {0} ({1}): {2}", (int)status, code ?? status.ToString(), message ?? status.ToString())) { ServerMessage = message };
         }
 
         async Task<HttpResponseMessage> SendAsync(HttpRequestMessage Request, bool HeadersOnly, CancellationToken cancellationToken)
@@ -301,7 +301,35 @@ namespace HS.IO.S3
             XElement root;
             try { root = XDocument.Parse(body).Root; } catch { return; }
             if (root != null && root.Name.LocalName == "Error")
-                throw new S3Exception(Response.StatusCode, Child(root, "Code"), "S3: " + (Child(root, "Message") ?? Child(root, "Code")));
+                throw new S3Exception(Response.StatusCode, Child(root, "Code"), "S3: " + (Child(root, "Message") ?? Child(root, "Code"))) { ServerMessage = Child(root, "Message") };
+        }
+
+        public async Task<List<S3DeleteError>> DeleteManyAsync(string Bucket, IList<string> Keys, CancellationToken cancellationToken)
+        {
+            var errors = new List<S3DeleteError>();
+            if (Keys == null || Keys.Count == 0) return errors;
+            if (Keys.Count > 1000) throw new ArgumentException("한 번에 1000개까지 지울 수 있습니다.", nameof(Keys));
+
+            // Quiet: 지우지 못한 것만 답에 온다
+            var delete = new XElement("Delete", new XElement("Quiet", "true"));
+            for (int i = 0; i < Keys.Count; i++) delete.Add(new XElement("Object", new XElement("Key", Keys[i])));
+            byte[] body = Encoding.UTF8.GetBytes(delete.ToString(SaveOptions.DisableFormatting));
+
+            var request = Build(HttpMethod.Post, Bucket, "", Dict("delete", ""), null, Sha256(body));
+            request.Content = new ByteArrayContent(body);
+            request.Content.Headers.TryAddWithoutValidation("Content-Type", "application/xml");
+            using (var md5 = MD5.Create()) request.Content.Headers.ContentMD5 = md5.ComputeHash(body); // 이 요청은 Content-MD5 가 꼭 있어야 한다
+            using (var response = await SendAsync(request, false, cancellationToken).ConfigureAwait(false))
+            {
+                if (!response.IsSuccessStatusCode) throw await ErrorAsync(response).ConfigureAwait(false);
+                string text = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                if (string.IsNullOrEmpty(text)) return errors;
+                var root = XDocument.Parse(text).Root;
+                if (root.Name.LocalName == "Error") throw new S3Exception(response.StatusCode, Child(root, "Code"), "S3: " + (Child(root, "Message") ?? Child(root, "Code"))) { ServerMessage = Child(root, "Message") };
+                foreach (var e in root.Elements())
+                    if (e.Name.LocalName == "Error") errors.Add(new S3DeleteError { Key = Child(e, "Key"), Code = Child(e, "Code"), Message = Child(e, "Message") });
+                return errors;
+            }
         }
 
         #region 나눠 올리기
@@ -328,6 +356,23 @@ namespace HS.IO.S3
             {
                 if (!response.IsSuccessStatusCode) throw await ErrorAsync(response).ConfigureAwait(false);
                 return Header(response, "ETag");
+            }
+        }
+
+        public async Task<string> CopyPartAsync(string Bucket, string Key, long Offset, long Count, string DestinationBucket, string DestinationKey, string UploadId, int PartNumber, CancellationToken cancellationToken)
+        {
+            var query = Dict("partNumber", PartNumber.ToString(CultureInfo.InvariantCulture), "uploadId", UploadId);
+            var headers = Dict("x-amz-copy-source", "/" + UriEncode(Bucket, false) + "/" + UriEncode(Key, true),
+                "x-amz-copy-source-range", "bytes=" + Offset.ToString(CultureInfo.InvariantCulture) + "-" + (Offset + Count - 1).ToString(CultureInfo.InvariantCulture));
+            using (var response = await SendAsync(Build(HttpMethod.Put, DestinationBucket, DestinationKey, query, headers, EmptyHash), false, cancellationToken).ConfigureAwait(false))
+            {
+                if (!response.IsSuccessStatusCode) throw await ErrorAsync(response).ConfigureAwait(false);
+                // 200 으로 답하고 본문에 오류를 줄 수 있다
+                var root = XDocument.Parse(await response.Content.ReadAsStringAsync().ConfigureAwait(false)).Root;
+                if (root.Name.LocalName == "Error") throw new S3Exception(response.StatusCode, Child(root, "Code"), "S3: " + (Child(root, "Message") ?? Child(root, "Code"))) { ServerMessage = Child(root, "Message") };
+                string etag = Child(root, "ETag");
+                if (string.IsNullOrEmpty(etag)) throw new S3Exception(response.StatusCode, null, "S3: 복사한 조각의 ETag 가 없습니다.");
+                return etag;
             }
         }
 

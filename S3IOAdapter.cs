@@ -31,6 +31,10 @@ namespace HS.IO.S3
         public long MultipartThreshold { get; set; } = 64L * 1024 * 1024;
         /// <summary>나눠 올릴 때 조각 크기 (바이트, 5MB 이상). 기본 16MB — 조각은 메모리에 담는다.</summary>
         public int PartSize { get; set; } = 16 * 1024 * 1024;
+        /// <summary>한 번에 복사할 수 있는 가장 큰 크기 (바이트). 이보다 크면 조각 복사. 기본 5GB (S3 의 한도).</summary>
+        public long MaxSingleCopy { get; set; } = 5L * 1024 * 1024 * 1024;
+        /// <summary>조각 복사의 조각 크기 (바이트, 5MB ~ 5GB). 기본 512MB.</summary>
+        public long CopyPartSize { get; set; } = 512L * 1024 * 1024;
 
         public S3IOAdapter(IS3Client Client, string Bucket)
         {
@@ -109,11 +113,59 @@ namespace HS.IO.S3
             return null;
         }
 
+        /// <summary>폴더 아래의 모든 객체 (하위 폴더의 것과 폴더 표시 객체 포함). Path 가 "" / "/" 면 버킷 전체.</summary>
+        public async Task<List<S3ObjectInfo>> GetAllObjectsAsync(string Path, CancellationToken cancellationToken)
+        {
+            string prefix = ToPrefix(Path);
+            var all = new List<S3ObjectInfo>();
+            string token = null;
+            do
+            {
+                var result = await Client.ListAsync(Bucket, prefix, null, 1000, token, cancellationToken).ConfigureAwait(false);
+                all.AddRange(result.Objects);
+                token = result.NextToken;
+            }
+            while (token != null);
+            return all;
+        }
+
         public override void Delete(string Path) => DeleteAsync(Path).GetAwaiter().GetResult();
         public override Task DeleteAsync(string Path, CancellationToken cancellationToken) => Client.DeleteAsync(Bucket, Path, cancellationToken);
         public override void DeleteDirectory(string Path) => DeleteDirectoryAsync(Path).GetAwaiter().GetResult();
         /// <summary>폴더 표시 객체만 지운다 (안의 객체는 그대로).</summary>
         public override Task DeleteDirectoryAsync(string Path, CancellationToken cancellationToken) => Client.DeleteAsync(Bucket, ToPrefix(Path), cancellationToken);
+
+        /// <summary>Recursive 면 폴더 아래의 모든 객체를 지운다 (1000개씩 묶어서). 지우지 못한 것이 있으면 <see cref="S3DeleteException"/>.</summary>
+        public void DeleteDirectory(string Path, bool Recursive) => DeleteDirectoryAsync(Path, Recursive, CancellationToken.None).GetAwaiter().GetResult();
+        public async Task DeleteDirectoryAsync(string Path, bool Recursive, CancellationToken cancellationToken)
+        {
+            if (!Recursive) { await DeleteDirectoryAsync(Path, cancellationToken).ConfigureAwait(false); return; }
+            var all = await GetAllObjectsAsync(Path, cancellationToken).ConfigureAwait(false);
+            var keys = new List<string>(Math.Min(all.Count, 1000));
+            for (int i = 0; i < all.Count; i++)
+            {
+                keys.Add(all[i].Key);
+                if (keys.Count == 1000 || i == all.Count - 1)
+                {
+                    var errors = await Client.DeleteManyAsync(Bucket, keys, cancellationToken).ConfigureAwait(false);
+                    if (errors != null && errors.Count > 0) throw new S3DeleteException(errors);
+                    keys.Clear();
+                }
+            }
+        }
+
+        /// <summary>폴더 옮기기 / 이름 바꾸기. S3 에는 없는 동작이라 안의 객체를 모두 복사한 뒤 원래 것을 지운다 (객체 수만큼 걸림).</summary>
+        public void MoveDirectory(string OriginalPath, string DestinationPath) => MoveDirectoryAsync(OriginalPath, DestinationPath, CancellationToken.None).GetAwaiter().GetResult();
+        public async Task MoveDirectoryAsync(string OriginalPath, string DestinationPath, CancellationToken cancellationToken)
+        {
+            string from = ToPrefix(OriginalPath), to = ToPrefix(DestinationPath);
+            if (from.Length == 0 || to.Length == 0) throw new IOException("버킷 맨 위는 옮길 수 없습니다.", unchecked((int)0x80070057));
+            if (to.StartsWith(from, StringComparison.Ordinal)) throw new IOException("폴더를 자기 안으로 옮길 수 없습니다.", unchecked((int)0x80070057));
+            var all = await GetAllObjectsAsync(from, cancellationToken).ConfigureAwait(false);
+            for (int i = 0; i < all.Count; i++)
+                await CopyAsync(all[i].Key, to + all[i].Key.Substring(from.Length), Bucket, all[i].Length, cancellationToken).ConfigureAwait(false);
+            await DeleteDirectoryAsync(from, true, cancellationToken).ConfigureAwait(false);
+        }
 
         public override bool Exist(string Path) => ExistAsync(Path).GetAwaiter().GetResult();
         public override async Task<bool> ExistAsync(string Path, CancellationToken cancellationToken) => await GetInfoAsync(Path, cancellationToken).ConfigureAwait(false) != null;
@@ -194,8 +246,42 @@ namespace HS.IO.S3
         }
 
         public override void Copy(string OriginalPath, string DestinationPath) => CopyAsync(OriginalPath, DestinationPath).GetAwaiter().GetResult();
-        public override Task CopyAsync(string OriginalPath, string DestinationPath, CancellationToken cancellationToken) => Client.CopyAsync(Bucket, OriginalPath, Bucket, DestinationPath, cancellationToken);
-        public Task CopyAsync(string OriginalPath, string DestinationPath, string DestinationBucket, CancellationToken cancellationToken) => Client.CopyAsync(Bucket, OriginalPath, DestinationBucket, DestinationPath, cancellationToken);
+        public override Task CopyAsync(string OriginalPath, string DestinationPath, CancellationToken cancellationToken) => CopyAsync(OriginalPath, DestinationPath, Bucket, -1, cancellationToken);
+        public Task CopyAsync(string OriginalPath, string DestinationPath, string DestinationBucket, CancellationToken cancellationToken) => CopyAsync(OriginalPath, DestinationPath, DestinationBucket, -1, cancellationToken);
+        /// <summary>
+        /// 서버 안에서 복사. <see cref="MaxSingleCopy"/> 를 넘으면 <see cref="CopyPartSize"/> 씩 조각 복사 (실패하면 취소).
+        /// </summary>
+        /// <param name="Length">원본 크기 (이미 알면 넘겨서 요청 하나를 줄임, 모르면 0 보다 작게).</param>
+        public async Task CopyAsync(string OriginalPath, string DestinationPath, string DestinationBucket, long Length, CancellationToken cancellationToken)
+        {
+            if (Length < 0)
+            {
+                var info = await Client.HeadAsync(Bucket, OriginalPath, cancellationToken).ConfigureAwait(false);
+                if (info == null) throw new FileNotFoundException("S3: 원본이 없습니다.", OriginalPath);
+                Length = info.Length;
+            }
+            if (Length <= MaxSingleCopy)
+            {
+                await Client.CopyAsync(Bucket, OriginalPath, DestinationBucket, DestinationPath, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
+            long partSize = Math.Min(Math.Max(CopyPartSize, 5L * 1024 * 1024), 5L * 1024 * 1024 * 1024);
+            if (Length / partSize >= 10000) partSize = Length / 10000 + 1; // 조각은 10000개까지
+            string uploadId = await Client.StartMultipartAsync(DestinationBucket, DestinationPath, null, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                var etags = new List<string>();
+                for (long offset = 0; offset < Length; offset += partSize)
+                    etags.Add(await Client.CopyPartAsync(Bucket, OriginalPath, offset, Math.Min(partSize, Length - offset), DestinationBucket, DestinationPath, uploadId, etags.Count + 1, cancellationToken).ConfigureAwait(false));
+                await Client.CompleteMultipartAsync(DestinationBucket, DestinationPath, uploadId, etags, cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                try { await Client.AbortMultipartAsync(DestinationBucket, DestinationPath, uploadId, CancellationToken.None).ConfigureAwait(false); } catch { }
+                throw;
+            }
+        }
 
         /// <summary>읽기 전용 (S3 는 읽기 / 쓰기를 한 스트림에서 못 함) — <see cref="OpenRead(string)"/> 와 같다.</summary>
         public override Stream Open(string Path) => OpenReadAsync(Path, CancellationToken.None).GetAwaiter().GetResult();
